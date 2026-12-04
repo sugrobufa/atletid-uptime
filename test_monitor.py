@@ -79,6 +79,22 @@ class ProbeTests(unittest.TestCase):
             with self.subTest(results=results):
                 self.assertEqual(monitor.witness_verdict({'status': 'finished', 'results': results}), expected)
 
+    def test_external_timeout_leaves_time_to_collect_two_target_failures(self):
+        def target_failure(country, asn):
+            return {'probe': {'country': country, 'asn': asn}, 'result': {
+                'status': 'failed', 'failureSource': 'target'}}
+
+        measurement = {'status': 'finished', 'results': [
+            target_failure('RU', 1), target_failure('DE', 2),
+        ]}
+        opener = Mock(side_effect=[
+            Response(b'{"id":"test-measurement"}'),
+            Response(json.dumps(measurement).encode()),
+        ])
+        self.assertEqual(monitor.confirm_external(opener=opener, sleep=Mock()), 'down')
+        request = opener.call_args_list[0].args[0]
+        self.assertEqual(json.loads(request.data)['timeout'], 10)
+
     def test_witness_internal_failure_cannot_create_an_alert(self):
         lost_probe = {'probe': {'country': 'DE', 'asn': 2}, 'result': {
             'status': 'failed', 'failureSource': 'internal'}}

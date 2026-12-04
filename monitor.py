@@ -133,7 +133,7 @@ def witness_verdict(measurement):
 
 def confirm_external(opener=urllib.request.urlopen, sleep=time.sleep, clock=time.monotonic):
     payload = {
-        'type': 'http', 'target': 'atletid.ru',
+        'type': 'http', 'target': 'atletid.ru', 'timeout': 10,
         'locations': [{'country': 'RU', 'limit': 2}, {'country': 'DE', 'limit': 1}],
         'measurementOptions': {
             'protocol': 'HTTPS',
@@ -144,7 +144,7 @@ def confirm_external(opener=urllib.request.urlopen, sleep=time.sleep, clock=time
     }
     request = urllib.request.Request(GLOBALPING, data=json.dumps(payload).encode(),
                                      headers={'Content-Type': 'application/json'})
-    deadline = clock() + 22
+    deadline = clock() + 25
     try:
         with opener(request, timeout=6) as response:
             created = json.loads(response.read(65536))
