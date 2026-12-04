@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "target": "https://atletid.ru/api/health",
-  "status": "up",
+  "status": "down",
   "events": [
     {
       "id": "self-test:activation-v1:down",
@@ -26,19 +26,28 @@
       "last_attempt_at": "2026-11-04T19:38:21.511959+00:00",
       "message_id": 839,
       "sent_at": "2026-11-04T19:38:21.511959+00:00"
+    },
+    {
+      "id": "41ffa9e25402486da0accb3b4ddb42c2",
+      "kind": "down",
+      "text": "🚨 AtletID: сайт или VPS недоступен извне\n04.12.2026 20:53 МСК\nДве проверки с паузой 20 секунд не прошли.\nhttps://atletid.ru/api/health\nПричина: timeout\nПроверка выполняется на GitHub, отдельно от VPS.",
+      "created_at": "2026-12-04T17:53:51.375307+00:00",
+      "status": "pending",
+      "attempts": 0,
+      "next_attempt": 1796406831.375307
     }
   ],
-  "last_persisted_at": 1796316531.500425,
+  "last_persisted_at": 1796406831.375307,
   "self_tests": {
     "activation-v1": {
       "created_at": "2026-11-04T19:38:21.511959+00:00"
     }
   },
-  "last_check_at": "2026-12-03T16:48:51.500425+00:00",
+  "last_check_at": "2026-12-04T17:53:51.375307+00:00",
   "last_probe": {
-    "ok": true,
-    "reason": "http_200_ok",
-    "attempts": 1
+    "ok": false,
+    "reason": "timeout",
+    "attempts": 2
   },
-  "last_transition_at": "2026-11-04T19:38:21.511959+00:00"
+  "last_transition_at": "2026-12-04T17:53:51.375307+00:00"
 }
