@@ -33,8 +33,9 @@
       "text": "🚨 AtletID: сайт или VPS недоступен извне\n04.12.2026 20:53 МСК\nДве проверки с паузой 20 секунд не прошли.\nhttps://atletid.ru/api/health\nПричина: timeout\nПроверка выполняется на GitHub, отдельно от VPS.",
       "created_at": "2026-12-04T17:53:51.375307+00:00",
       "status": "pending",
-      "attempts": 0,
-      "next_attempt": 1796406831.375307
+      "attempts": 1,
+      "next_attempt": 1796406891.375307,
+      "last_attempt_at": "2026-12-04T17:53:51.375307+00:00"
     }
   ],
   "last_persisted_at": 1796406831.375307,
