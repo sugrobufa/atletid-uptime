@@ -1,36 +1,39 @@
 #!/usr/bin/env python3
-"""Independent HTTPS/Telegram monitor; no access to the VPS or application data."""
+"""Check AtletID from Cloud.ru and confirm outages from independent networks."""
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as dt
+import http.client
 import json
 import os
+from pathlib import Path
+import re
 import socket
 import ssl
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
 
 TARGET = 'https://atletid.ru/api/health'
-STATE_BRANCH = 'monitor-state'
-HEARTBEAT_INTERVAL = 86400
+USER_AGENT = 'AtletID-external-monitor/2.0'
+GLOBALPING = 'https://api.globalping.io/v1/measurements'
+TELEGRAM_HOST = 'api.telegram.org'
 RETRY_INTERVALS = (60, 300, 900, 1800)
-TEST_ID = 'activation-v1'
 MSK = dt.timezone(dt.timedelta(hours=3))
 
 
 class MonitorError(Exception):
-    """Only a fixed, non-sensitive code may be printed."""
+    """Fixed diagnostic codes that do not contain response bodies or credentials."""
 
 
 class DeliveryError(MonitorError):
     def __init__(self, code, retry_after=0):
         super().__init__(code)
-        self.retry_after = max(0, min(int(retry_after or 0), 86400))
+        self.retry_after = max(0, min(retry_after, 86400)) if type(retry_after) is int else 0
 
 
 def iso(now):
@@ -41,26 +44,31 @@ def display_time(now):
     return dt.datetime.fromtimestamp(now, MSK).strftime('%d.%m.%Y %H:%M МСК')
 
 
-def initial_state():
-    return {'schema': 1, 'target': TARGET, 'status': None, 'events': [],
-            'last_persisted_at': 0, 'self_tests': {}}
+def valid_health(body):
+    try:
+        document = json.loads(body)
+    except (ValueError, UnicodeError):
+        return False
+    return isinstance(document, dict) and document.get('ok') is True
 
 
-def validate_state(state):
-    if (not isinstance(state, dict) or state.get('schema') != 1
-            or state.get('target') != TARGET or state.get('status') not in (None, 'up', 'down')
-            or not isinstance(state.get('events'), list)
-            or not isinstance(state.get('self_tests'), dict)):
-        raise MonitorError('invalid_monitor_state')
-    if len(state['events']) > 1000:
-        raise MonitorError('monitor_state_too_large')
-    return state
+def network_reason(error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, TimeoutError):
+        return 'timeout'
+    if isinstance(reason, ssl.SSLError):
+        return 'tls_error'
+    if isinstance(reason, socket.gaierror):
+        return 'dns_error'
+    if isinstance(reason, ConnectionRefusedError):
+        return 'connection_refused'
+    return 'network_error'
 
 
 def probe_once(url=TARGET, opener=urllib.request.urlopen):
     request = urllib.request.Request(url, headers={
-        'User-Agent': 'AtletID-external-monitor/1.0',
-        'Cache-Control': 'no-cache', 'Accept': 'application/json'})
+        'User-Agent': USER_AGENT, 'Cache-Control': 'no-cache', 'Accept': 'application/json',
+    })
     try:
         with opener(request, timeout=12) as response:
             if response.status != 200:
@@ -70,21 +78,12 @@ def probe_once(url=TARGET, opener=urllib.request.urlopen):
             raw = response.read(65537)
             if len(raw) > 65536:
                 return {'ok': False, 'reason': 'response_too_large'}
-            body = json.loads(raw)
-            if not isinstance(body, dict) or body.get('ok') is not True:
-                return {'ok': False, 'reason': 'health_not_ok'}
-            return {'ok': True, 'reason': 'http_200_ok'}
+            ok = valid_health(raw)
+            return {'ok': ok, 'reason': 'http_200_ok' if ok else 'health_not_ok'}
     except urllib.error.HTTPError as error:
         return {'ok': False, 'reason': 'http_' + str(error.code)}
-    except (TimeoutError, socket.timeout):
-        return {'ok': False, 'reason': 'timeout'}
-    except ssl.SSLError:
-        return {'ok': False, 'reason': 'tls_error'}
-    except urllib.error.URLError as error:
-        return {'ok': False, 'reason': 'timeout' if isinstance(error.reason, TimeoutError)
-                else 'network_or_tls_error'}
-    except (ValueError, UnicodeError):
-        return {'ok': False, 'reason': 'invalid_json'}
+    except (OSError, http.client.HTTPException) as error:
+        return {'ok': False, 'reason': network_reason(error)}
 
 
 def probe(check=probe_once, sleep=time.sleep):
@@ -95,185 +94,275 @@ def probe(check=probe_once, sleep=time.sleep):
     return {**check(), 'attempts': 2}
 
 
-class GithubStore:
-    def __init__(self, repository, token):
-        self.repository, self.token, self.sha = repository, token, None
+def witness_verdict(measurement):
+    if not isinstance(measurement, dict) or measurement.get('status') != 'finished':
+        return 'inconclusive'
+    results = measurement.get('results')
+    if not isinstance(results, list):
+        return 'inconclusive'
+    failures = set()
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        location, result = entry.get('probe'), entry.get('result')
+        if not isinstance(location, dict) or not isinstance(result, dict):
+            continue
+        country, asn = location.get('country'), location.get('asn')
+        if country not in ('RU', 'DE') or type(asn) is not int or asn <= 0:
+            continue
+        if result.get('status') == 'failed' and result.get('failureSource') in ('target', 'resolver'):
+            failures.add((country, asn))
+        if result.get('status') != 'finished':
+            continue
+        tls = result.get('tls')
+        code = result.get('statusCode')
+        if not isinstance(tls, dict) or type(code) is not int:
+            continue
+        if tls.get('authorized') is False or 300 <= code <= 599:
+            failures.add((country, asn))
+        elif tls.get('authorized') is True and code == 200 and not result.get('truncated'):
+            body = result.get('rawBody')
+            if isinstance(body, str):
+                if valid_health(body):
+                    return 'up'
+                failures.add((country, asn))
+    russian = {asn for country, asn in failures if country == 'RU'}
+    german = {asn for country, asn in failures if country == 'DE'}
+    return 'down' if russian and german and len(russian | german) >= 2 else 'inconclusive'
 
-    def request(self, method, path, payload=None, missing_ok=False):
-        data = None if payload is None else json.dumps(payload).encode()
-        request = urllib.request.Request('https://api.github.com/repos/' + self.repository + path,
-            method=method, data=data, headers={
-                'Authorization': 'Bearer ' + self.token,
-                'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json',
-                'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'AtletID-external-monitor'})
-        try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as error:
-            if missing_ok and error.code == 404:
-                return None
-            raise MonitorError('github_http_' + str(error.code)) from None
-        except (OSError, ValueError):
-            raise MonitorError('github_network_or_invalid_response') from None
+
+def confirm_external(opener=urllib.request.urlopen, sleep=time.sleep, clock=time.monotonic):
+    payload = {
+        'type': 'http', 'target': 'atletid.ru',
+        'locations': [{'country': 'RU', 'limit': 2}, {'country': 'DE', 'limit': 1}],
+        'measurementOptions': {
+            'protocol': 'HTTPS',
+            'request': {'method': 'GET', 'path': '/api/health', 'headers': {
+                'User-Agent': USER_AGENT, 'Accept': 'application/json', 'Cache-Control': 'no-cache',
+            }},
+        },
+    }
+    request = urllib.request.Request(GLOBALPING, data=json.dumps(payload).encode(),
+                                     headers={'Content-Type': 'application/json'})
+    deadline = clock() + 22
+    try:
+        with opener(request, timeout=6) as response:
+            created = json.loads(response.read(65536))
+        measurement_id = created.get('id') if isinstance(created, dict) else None
+        if not isinstance(measurement_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', measurement_id):
+            return 'inconclusive'
+        while deadline - clock() > 1:
+            sleep(1)
+            with opener(GLOBALPING + '/' + measurement_id, timeout=min(5, deadline - clock())) as response:
+                result = json.loads(response.read(262144))
+            if not isinstance(result, dict) or result.get('status') != 'in-progress':
+                return witness_verdict(result)
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return 'inconclusive'
+
+
+def check_site(primary=probe, witness=confirm_external, recheck=probe_once):
+    local = primary()
+    if local['ok']:
+        return {**local, 'verdict': 'up'}
+    external = witness()
+    if external != 'down':
+        return {**local, 'verdict': 'inconclusive', 'external': external}
+    final = recheck()
+    return {**final, 'attempts': local['attempts'] + 1,
+            'verdict': 'up' if final['ok'] else 'down', 'external': external}
+
+
+def initial_state():
+    return {'schema': 2, 'target': TARGET, 'status': None, 'events': []}
+
+
+class FileStore:
+    def __init__(self, path):
+        self.path = Path(path)
 
     def load(self):
-        data = self.request('GET', '/contents/state.json?ref=' + STATE_BRANCH, missing_ok=True)
-        if data is None:
-            # A missing state is expected only on a new, existing state branch.
-            # API/branch errors must not reset notification history.
-            self.request('GET', '/git/ref/heads/' + STATE_BRANCH)
-            return initial_state()
-        self.sha = data['sha']
         try:
-            return validate_state(json.loads(base64.b64decode(data['content'])))
-        except (ValueError, KeyError):
+            state = json.loads(self.path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return initial_state()
+        except (ValueError, UnicodeError):
             raise MonitorError('invalid_monitor_state') from None
+        if (not isinstance(state, dict) or state.get('schema') != 2 or state.get('target') != TARGET
+                or state.get('status') not in (None, 'up', 'down') or not isinstance(state.get('events'), list)
+                or len(state['events']) > 101 or any(not isinstance(event, dict) for event in state['events'])):
+            raise MonitorError('invalid_monitor_state')
+        return state
 
-    def save(self, state, now):
-        state['last_persisted_at'] = now
-        payload = {'message': 'monitor: persist status and notification outbox',
-                   'branch': STATE_BRANCH,
-                   'content': base64.b64encode((json.dumps(state, ensure_ascii=False, indent=2)
-                                               + '\n').encode()).decode()}
-        if self.sha:
-            payload['sha'] = self.sha
-        data = self.request('PUT', '/contents/state.json', payload)
-        self.sha = data['content']['sha']
-
-
-def queue_event(state, event_id, kind, text, now):
-    if any(event['id'] == event_id for event in state['events']):
-        return False
-    state['events'].append({'id': event_id, 'kind': kind, 'text': text,
-                            'created_at': iso(now), 'status': 'pending',
-                            'attempts': 0, 'next_attempt': now})
-    return True
+    def save(self, state):
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent,
+                                             prefix='.uptime-', delete=False) as file:
+                temp_path = Path(file.name)
+                json.dump(state, file, ensure_ascii=False, indent=2)
+                file.write('\n')
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temp_path, self.path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
 
 def observe(state, result, now):
-    status, previous = 'up' if result['ok'] else 'down', state['status']
     state['last_check_at'], state['last_probe'] = iso(now), result
-    if status == previous:
-        return False
-    state['status'], state['last_transition_at'] = status, iso(now)
-    if previous is None and status == 'up':
-        return True
-    if status == 'down':
-        text = ('🚨 AtletID: сайт или VPS недоступен извне\n' + display_time(now)
-                + '\nДве проверки с паузой 20 секунд не прошли.\n'
-                + TARGET + '\nПричина: ' + result['reason']
-                + '\nПроверка выполняется на GitHub, отдельно от VPS.')
+    verdict, previous = result['verdict'], state['status']
+    if verdict == 'inconclusive' or verdict == previous:
+        return
+    state['status'], state['last_transition_at'] = verdict, iso(now)
+    last = state['events'][-1] if state['events'] else None
+    if last and last['status'] == 'pending':
+        last['status'] = 'superseded'
+    if verdict == 'up':
+        if not last or last['kind'] != 'down' or last['status'] != 'sent':
+            return
+        text = ('✅ AtletID снова доступен\n' + display_time(now)
+                + '\n' + TARGET + ' отвечает HTTP 200 и ok=true при проверке с Cloud.ru.')
     else:
-        text = ('✅ AtletID: доступность восстановлена\n' + display_time(now)
-                + '\n' + TARGET + ' отвечает HTTP 200, ok=true.\nПроверка с GitHub.')
-    queue_event(state, uuid.uuid4().hex, status, text, now)
-    return True
+        text = ('🚨 Подтверждена недоступность AtletID\n' + display_time(now)
+                + '\n' + TARGET + '\nПроверки с Cloud.ru и из независимых сетей не прошли.'
+                + '\nРезультат Cloud.ru: ' + result['reason'])
+    state['events'] = state['events'][-99:]
+    state['events'].append({'id': uuid.uuid4().hex, 'kind': verdict, 'text': text,
+                            'created_at': iso(now), 'status': 'pending',
+                            'attempts': 0, 'next_attempt': now})
 
 
-def queue_self_test(state, now):
-    if TEST_ID in state['self_tests']:
-        return False
-    state['self_tests'][TEST_ID] = {'created_at': iso(now)}
-    queue_event(state, 'self-test:' + TEST_ID + ':down', 'test',
-                '🧪 ТЕСТ внешнего мониторинга AtletID\nУсловный сбой VPS.\n'
-                'Сообщение отправлено с GitHub, независимо от VPS.\n'
-                'Рабочий сервер продолжает работать.', now)
-    queue_event(state, 'self-test:' + TEST_ID + ':up', 'test',
-                '🧪 ТЕСТ внешнего мониторинга AtletID\nУсловное восстановление.\n'
-                'Проверка уведомлений о сбое и восстановлении завершена.', now)
-    return True
-
-
-def telegram_send(token, chat, text, opener=urllib.request.urlopen):
-    request = urllib.request.Request('https://api.telegram.org/bot' + token + '/sendMessage',
-        data=json.dumps({'chat_id': chat, 'text': text, 'disable_web_page_preview': True}).encode(),
-        headers={'Content-Type': 'application/json'})
+def telegram_config():
     try:
-        with opener(request, timeout=15) as response:
-            data = json.load(response)
-    except urllib.error.HTTPError as error:
+        path = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'telegram.json'
+        config = json.loads(path.read_text(encoding='utf-8'))
+        if (not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', config['bot_token'])
+                or int(config['chat_id']) <= 0 or config['username'].lstrip('@').lower() != 'atletidbot'):
+            raise ValueError
+        return config
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        raise MonitorError('invalid_telegram_credential') from None
+
+
+def telegram_connection(fallback_ip):
+    connection = http.client.HTTPSConnection(TELEGRAM_HOST, timeout=4)
+    try:
+        connection.connect()
+    except OSError:
+        connection.close()
+        if not fallback_ip:
+            raise
+        raw_socket = socket.create_connection((fallback_ip, 443), timeout=4)
         try:
-            body = json.load(error)
-        except (ValueError, OSError):
-            body = {}
-        raise DeliveryError('telegram_http_' + str(error.code),
-                            body.get('parameters', {}).get('retry_after', 0)) from None
-    except (OSError, ValueError):
+            connection.sock = ssl.create_default_context().wrap_socket(raw_socket, server_hostname=TELEGRAM_HOST)
+        except OSError:
+            raw_socket.close()
+            raise
+    connection.sock.settimeout(12)
+    return connection
+
+
+def telegram_call(config, method, payload, connect=telegram_connection):
+    try:
+        connection = connect(os.environ.get('ATLETID_TELEGRAM_FALLBACK_IP'))
+        try:
+            connection.request('POST', '/bot' + config['bot_token'] + '/' + method,
+                               body=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(65537)
+            status = response.status
+        finally:
+            connection.close()
+    except (OSError, ValueError, http.client.HTTPException):
         raise DeliveryError('telegram_network_or_unknown_result') from None
-    message_id = data.get('result', {}).get('message_id')
-    if data.get('ok') is not True or not isinstance(message_id, int):
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if status != 200:
+        parameters = data.get('parameters') if isinstance(data, dict) else None
+        retry = parameters.get('retry_after', 0) if isinstance(parameters, dict) else 0
+        raise DeliveryError('telegram_http_' + str(status), retry)
+    if not isinstance(data, dict) or data.get('ok') is not True or not isinstance(data.get('result'), dict):
+        raise DeliveryError('telegram_unconfirmed')
+    return data['result']
+
+
+def telegram_send(config, text):
+    result = telegram_call(config, 'sendMessage', {'chat_id': config['chat_id'], 'text': text,
+                                                   'disable_web_page_preview': True})
+    message_id = result.get('message_id')
+    if type(message_id) is not int or message_id <= 0:
         raise DeliveryError('telegram_unconfirmed')
     return message_id
 
 
-def run(store, sender, result, now, self_test=False):
+def check_telegram(config):
+    bot = telegram_call(config, 'getMe', {})
+    chat = telegram_call(config, 'getChat', {'chat_id': config['chat_id']})
+    if (str(bot.get('username')).lower() != 'atletidbot' or chat.get('type') != 'private'
+            or str(chat.get('id')) != str(config['chat_id'])):
+        raise MonitorError('unexpected_telegram_destination')
+    return {'ok': True, 'bot': 'AtletIDBot', 'recipient': 'private'}
+
+
+def run(store, sender, result, now):
     state = store.load()
-    changed = observe(state, result, now)
-    if self_test:
-        changed = queue_self_test(state, now) or changed
-    pending = [event for event in state['events'] if event['status'] != 'sent']
-    sent = [event for event in state['events'] if event['status'] == 'sent']
-    if len(sent) > 100:
-        state['events'] = sent[-100:] + pending
-        changed = True
-    if len(pending) > 100:
-        raise MonitorError('notification_backlog_too_large')
-    if changed or now - state.get('last_persisted_at', 0) >= HEARTBEAT_INTERVAL:
-        store.save(state, now)
+    observe(state, result, now)
+    store.save(state)
     delivered = 0
-    for event in state['events']:
-        if event['status'] == 'sent':
-            continue
-        # Preserve order: a recovery never overtakes its failed alert.
-        if event['next_attempt'] > now:
-            break
+    event = next((event for event in state['events'] if event['status'] == 'pending'), None)
+    if event and event['kind'] == result['verdict'] and event['next_attempt'] <= now:
         event['attempts'] += 1
-        event['next_attempt'] = now + RETRY_INTERVALS[min(event['attempts'] - 1, 3)]
+        event['next_attempt'] = now + RETRY_INTERVALS[min(event['attempts'] - 1, len(RETRY_INTERVALS) - 1)]
         event['last_attempt_at'] = iso(now)
-        # Persist the retry claim before sending. A dead runner retries later.
-        store.save(state, now)
+        store.save(state)
         try:
             message_id = sender(event['text'])
         except DeliveryError as error:
             event['last_error'] = str(error)
             event['next_attempt'] = max(event['next_attempt'], now + error.retry_after)
-            store.save(state, now)
-            break
-        event.update(status='sent', message_id=message_id, sent_at=iso(now))
-        event.pop('last_error', None)
-        store.save(state, now)
-        delivered += 1
-    pending = sum(event['status'] != 'sent' for event in state['events'])
-    return {'ok': pending == 0, 'checkedAt': iso(now), 'status': state['status'],
-            'probe': result, 'delivered': delivered, 'pendingDeliveries': pending,
-            'selfTestConfirmed': all(any(e['id'] == 'self-test:' + TEST_ID + ':' + suffix
-                                         and e['status'] == 'sent' for e in state['events'])
-                                     for suffix in ('down', 'up'))}
+        else:
+            event.update(status='sent', message_id=message_id, sent_at=iso(now))
+            event.pop('last_error', None)
+            delivered = 1
+        store.save(state)
+    pending = int(event is not None and event['status'] == 'pending')
+    report = {'ok': pending == 0, 'checkedAt': iso(now), 'status': state['status'],
+              'probe': result, 'delivered': delivered, 'pendingDeliveries': pending}
+    if pending and event.get('last_error'):
+        report['deliveryError'] = event['last_error']
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mode', choices=('monitor', 'self-test'), default='monitor')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--probe-only', action='store_true', help='Check public HTTPS without sending or saving state')
+    modes.add_argument('--check-witness', action='store_true', help='Check the independent measurement provider')
+    modes.add_argument('--check-telegram', action='store_true', help='Check the bot and recipient without sending a message')
     args = parser.parse_args()
+    started = time.time()
     try:
-        token, chat = os.environ['TELEGRAM_BOT_TOKEN'], os.environ['TELEGRAM_CHAT_ID']
-        if not token or not chat:
-            raise MonitorError('missing_telegram_secrets')
-        store = GithubStore(os.environ['GITHUB_REPOSITORY'], os.environ['GH_TOKEN'])
-        report = run(store, lambda text: telegram_send(token, chat, text), probe(), time.time(),
-                     self_test=args.mode == 'self-test')
-        print(json.dumps(report))
-        summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
-        if summary_path:
-            with open(summary_path, 'a', encoding='utf-8') as output:
-                output.write('External AtletID monitor: **' + report['status'] + '**\n\n'
-                             + 'Checked: ' + report['checkedAt'] + '\n\n'
-                             + 'Pending Telegram deliveries: ' + str(report['pendingDeliveries']) + '\n')
+        if args.probe_only:
+            report = probe()
+        elif args.check_witness:
+            verdict = confirm_external()
+            report = {'ok': verdict == 'up', 'external': verdict}
+        elif args.check_telegram:
+            report = check_telegram(telegram_config())
+        else:
+            store = FileStore(Path(os.environ['STATE_DIRECTORY']) / 'state.json')
+            result = check_site()
+            report = run(store, lambda text: telegram_send(telegram_config(), text), result, time.time())
+        print(json.dumps({**report, 'startedAt': iso(started)}))
         return 0 if report['ok'] else 1
     except Exception as error:
-        # SDK error strings can contain Telegram URLs and tokens.
         code = str(error) if isinstance(error, MonitorError) else type(error).__name__
-        print(json.dumps({'ok': False, 'errorCode': code}))
+        print(json.dumps({'ok': False, 'errorCode': code, 'startedAt': iso(started)}))
         return 1
 
 

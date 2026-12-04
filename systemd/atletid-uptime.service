@@ -1,0 +1,23 @@
+[Unit]
+Description=AtletID public production availability monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=atletid-uptime
+StateDirectoryMode=0700
+LoadCredentialEncrypted=telegram.json:/etc/credstore.encrypted/atletid-uptime-telegram.cred
+Environment=ATLETID_TELEGRAM_FALLBACK_IP=149.154.167.220
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /usr/local/lib/atletid-uptime/monitor.py
+TimeoutStartSec=2min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
